@@ -1,4 +1,5 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { setFormatPreferences } from "../ui/format.js";
 
 /** §8 screen 9 "Preferences": simple client-only settings, persisted in localStorage. */
 export interface Preferences {
@@ -23,10 +24,20 @@ const DEFAULTS: Preferences = {
 
 const STORAGE_KEY = "discvault:preferences";
 
+/** Keeps only stored values whose type matches the default's, so a corrupt entry can't leak through. */
 function readInitial(): Preferences {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Preferences>) } : DEFAULTS;
+    const stored = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    const prefs: Record<string, unknown> = { ...DEFAULTS };
+    for (const key of Object.keys(DEFAULTS) as (keyof Preferences)[]) {
+      if (typeof stored[key] === typeof DEFAULTS[key]) prefs[key] = stored[key];
+    }
+    const result = prefs as unknown as Preferences;
+    if (!["decimal", "binary"].includes(result.sizeUnits)) result.sizeUnits = DEFAULTS.sizeUnits;
+    if (!["iso", "us", "long"].includes(result.dateFormat)) result.dateFormat = DEFAULTS.dateFormat;
+    if (!["Files", "Folders", "Both"].includes(result.defaultSearchScope)) result.defaultSearchScope = DEFAULTS.defaultSearchScope;
+    return result;
   } catch {
     return DEFAULTS;
   }
@@ -41,6 +52,8 @@ const PreferencesContext = createContext<PreferencesContextValue | null>(null);
 
 export function PreferencesProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState<Preferences>(readInitial);
+  // Synchronously, before children render, so the formatters already use the current units/format.
+  setFormatPreferences(prefs);
 
   useEffect(() => {
     try {
@@ -54,7 +67,8 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     setPrefs((p) => ({ ...p, [key]: value }));
   }, []);
 
-  return <PreferencesContext.Provider value={{ prefs, setPref }}>{children}</PreferencesContext.Provider>;
+  const value = useMemo(() => ({ prefs, setPref }), [prefs, setPref]);
+  return <PreferencesContext.Provider value={value}>{children}</PreferencesContext.Provider>;
 }
 
 export function usePreferences(): PreferencesContextValue {

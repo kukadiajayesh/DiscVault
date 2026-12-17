@@ -3,12 +3,15 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { analyzeDiscWithAi, buildModelFallbackChain, fetchPreviewImagesForDisc } from "../ai/analyze.js";
 import { listGeminiModels } from "../ai/gemini.js";
-import { getGeminiApiKey, getGeminiModel } from "../ai/gemini-key.js";
+import { getActiveGeminiKeyId, getGeminiApiKey, getGeminiModel } from "../ai/gemini-key.js";
+import { invalidateDiscItemQueries } from "../app/query-client.js";
+import { useSession } from "../app/session.js";
 import type { FolderChild } from "../db/catalog.js";
 import { vaultWorker } from "../db/rpc.js";
 import { formatCount, formatDate, formatSizeKb } from "../ui/format.js";
 import { Icon, type IconName } from "../ui/icons.js";
 import { ItemPreviewImage } from "../ui/item-preview-image.js";
+import { capacityPct } from "../ui/media.js";
 import { ConfirmDialog, categoryColor, Meter, Overlay } from "../ui/primitives.js";
 
 type Tab = "browse" | "overview" | "activity";
@@ -37,6 +40,7 @@ export default function DiscExplorer() {
   const crumbs = currentPath ? currentPath.split("/") : [];
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { refreshStats } = useSession();
 
   const [tab, setTab] = useState<Tab>("browse");
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
@@ -49,17 +53,15 @@ export default function DiscExplorer() {
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (showLogsDialog) {
-      const _v = logs.length;
-      logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
+    if (showLogsDialog && logs.length > 0) logEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs.length, showLogsDialog]);
 
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiModel, setAiModel] = useState(() => getGeminiModel());
   const geminiApiKey = getGeminiApiKey();
   const aiModelsQuery = useQuery({
-    queryKey: ["gemini-models", geminiApiKey],
+    // Keyed by the active key's id, never the secret itself (query keys show up in devtools/cache dumps).
+    queryKey: ["gemini-models", getActiveGeminiKeyId()],
     queryFn: () => listGeminiModels(geminiApiKey as string),
     enabled: !!geminiApiKey,
     staleTime: 5 * 60 * 1000,
@@ -108,15 +110,26 @@ export default function DiscExplorer() {
     await queryClient.invalidateQueries({ queryKey: ["disc", discNo] });
   };
 
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const doDelete = async () => {
-    await vaultWorker().deleteDisc(discNo);
+    try {
+      await vaultWorker().deleteDisc(discNo);
+    } catch (err) {
+      setConfirmDelete(false);
+      setActionError(`Could not delete disc #${discNo}: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     setConfirmDelete(false);
+    // Drop every cached view of this disc (lists, counts, stats) before leaving, so /discs and the
+    // dashboard don't briefly show a disc that no longer exists.
+    await Promise.allSettled([refreshStats(), queryClient.invalidateQueries()]);
     navigate({ to: "/discs" });
   };
 
   const addLog = (msg: string) => {
     const timestamp = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const safeMsg = msg.length > 1000 ? msg.slice(0, 1000) + "… (truncated)" : msg;
+    const safeMsg = msg.length > 1000 ? `${msg.slice(0, 1000)}… (truncated)` : msg;
     setLogs((prev) => {
       const next = [...prev, { id: `${Date.now()}-${Math.random()}`, text: `[${timestamp}] ${safeMsg}` }];
       return next.slice(-100);
@@ -143,10 +156,7 @@ export default function DiscExplorer() {
         onLog: addLog,
       });
       setAiModel(result.model);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["disc-items", discNo] }),
-        queryClient.invalidateQueries({ queryKey: ["disc", discNo] }),
-      ]);
+      await Promise.all([invalidateDiscItemQueries(queryClient), queryClient.invalidateQueries({ queryKey: ["disc", discNo] })]);
       // Fire-and-forget: item cards are already useful without preview images, so don't block on
       // them — re-invalidate once they've resolved so the cards pick them up.
       addLog("Starting background preview images search...");
@@ -154,7 +164,7 @@ export default function DiscExplorer() {
         .catch((err) => addLog(`Preview search error: ${err instanceof Error ? err.message : String(err)}`))
         .then(() => {
           addLog("Background preview search finished.");
-          queryClient.invalidateQueries({ queryKey: ["disc-items", discNo] });
+          void invalidateDiscItemQueries(queryClient);
         });
     } catch (err) {
       setAiError(err instanceof Error ? err.message : String(err));
@@ -165,16 +175,64 @@ export default function DiscExplorer() {
   };
 
   const removeItem = async (id: string) => {
-    await vaultWorker().removeDiscItem(id);
-    await queryClient.invalidateQueries({ queryKey: ["disc-items", discNo] });
+    try {
+      await vaultWorker().removeDiscItem(id);
+    } catch (err) {
+      setActionError(`Could not remove that item: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    await invalidateDiscItemQueries(queryClient);
   };
 
   const d = discQuery.data;
-  const capKb = /9$/.test(d?.media_type ?? "") ? 8_500_000 : 4_700_000;
-  const pct = d && d.total_kb > 0 ? Math.min(100, Math.round((d.total_kb / capKb) * 100)) : 0;
+  const pct = Math.round(capacityPct(d?.total_kb, d?.media_type));
+
+  if (discQuery.isError) {
+    return (
+      <div role="alert" style={{ display: "flex", flexDirection: "column", gap: 10, padding: "26px 24px" }}>
+        <span style={{ font: "600 14px/1.3 'Instrument Sans', system-ui, sans-serif" }}>Could not load disc #{params.no}</span>
+        <span style={{ font: "400 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-text-3)" }}>
+          {discQuery.error instanceof Error ? discQuery.error.message : String(discQuery.error)}
+        </span>
+        <button
+          type="button"
+          onClick={() => void discQuery.refetch()}
+          style={{ alignSelf: "flex-start", minHeight: 30, padding: "0 12px" }}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            margin: "12px 24px 0",
+            padding: "9px 12px",
+            borderRadius: 9,
+            border: "1px solid var(--dv-err)",
+            color: "var(--dv-err)",
+            font: "500 12px/1.4 'Instrument Sans', system-ui, sans-serif",
+          }}
+        >
+          <span style={{ flex: 1 }}>{actionError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setActionError(null)}
+            style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", fontSize: 14 }}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <div
         style={{
           flex: "none",
@@ -655,11 +713,6 @@ export default function DiscExplorer() {
                 <button
                   type="button"
                   onClick={analyzeWithAi}
-                  onMouseEnter={() => {
-                    if (logs.length > 0) {
-                      setShowLogsDialog(true);
-                    }
-                  }}
                   disabled={analyzing}
                   style={{
                     minHeight: 26,
@@ -746,7 +799,26 @@ export default function DiscExplorer() {
               </span>
             )}
             {aiError && (
-              <span style={{ font: "400 11px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>{aiError}</span>
+              <span role="alert" style={{ font: "400 11px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>
+                {aiError}
+              </span>
+            )}
+            {logs.length > 0 && !showLogsDialog && (
+              <button
+                type="button"
+                onClick={() => setShowLogsDialog(true)}
+                style={{
+                  alignSelf: "flex-start",
+                  padding: 0,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--dv-accent)",
+                  font: "500 11px/1.4 'Instrument Sans', system-ui, sans-serif",
+                  cursor: "pointer",
+                }}
+              >
+                View analysis log ({logs.length})
+              </button>
             )}
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -818,6 +890,7 @@ export default function DiscExplorer() {
             <button
               type="button"
               onClick={() => setShowLogsDialog(false)}
+              aria-label="Close analysis log"
               style={{
                 border: 0,
                 background: "transparent",

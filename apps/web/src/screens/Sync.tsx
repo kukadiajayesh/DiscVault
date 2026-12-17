@@ -4,6 +4,7 @@ import { useState } from "react";
 import { apiRequest } from "../account/session.js";
 import { useSession } from "../app/session.js";
 import { vaultWorker } from "../db/rpc.js";
+import { downloadVaultArchive } from "../ui/download.js";
 import { formatDate, formatSizeKb } from "../ui/format.js";
 import { ConfirmDialog, Meter } from "../ui/primitives.js";
 
@@ -26,6 +27,7 @@ export default function Sync() {
   const lastSyncAt = syncStatus?.state === "synced" ? syncStatus.lastSyncAt : null;
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const storageQuery = useQuery({ queryKey: ["storage-estimate"], queryFn: () => vaultWorker().storageEstimate() });
   const outboxQuery = useQuery({ queryKey: ["outbox"], queryFn: () => vaultWorker().listOutbox() });
@@ -43,38 +45,59 @@ export default function Sync() {
     await runSync(true);
   };
 
-  const discard = async (id: string) => {
-    await vaultWorker().discardOutboxEntry(id);
-    await queryClient.invalidateQueries({ queryKey: ["outbox"] });
-    await refreshStats();
+  const [actionError, setActionError] = useState<string | null>(null);
+  /** Runs a button action, surfacing a failure instead of leaving an unhandled rejection. */
+  const act = async (label: string, fn: () => Promise<unknown>) => {
+    setActionError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setActionError(`${label} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
-  const keepTheirs = async (id: string) => {
-    await vaultWorker().keepTheirs(id);
-    await queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+  /** Resolving a conflict changes the conflict list, the outbox and the pending-change count. */
+  const refreshQueues = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["outbox"] }),
+      queryClient.invalidateQueries({ queryKey: ["conflicts"] }),
+      refreshStats(),
+    ]);
   };
 
-  const dismissConflict = async (id: string) => {
-    await vaultWorker().dismissConflict(id);
-    await queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-  };
+  const discard = (id: string) =>
+    act("Discard", async () => {
+      await vaultWorker().discardOutboxEntry(id);
+      await refreshQueues();
+    });
 
-  const revokeDevice = async (id: string) => {
-    await apiRequest("DELETE", `/devices/${id}`);
-    await queryClient.invalidateQueries({ queryKey: ["devices"] });
-  };
+  const keepTheirs = (id: string) =>
+    act("Keep theirs", async () => {
+      await vaultWorker().keepTheirs(id);
+      await refreshQueues();
+      // Pull the server's current row right away rather than at the next automatic sync.
+      await runSync(true);
+    });
+
+  const dismissConflict = (id: string) =>
+    act("Keep mine", async () => {
+      await vaultWorker().dismissConflict(id);
+      await refreshQueues();
+    });
+
+  const revokeDevice = (id: string) =>
+    act("Revoke device", async () => {
+      await apiRequest("DELETE", `/devices/${id}`);
+      await queryClient.invalidateQueries({ queryKey: ["devices"] });
+    });
 
   const exportBackup = async () => {
     setExporting(true);
+    setExportError(null);
     try {
-      const { zip } = await vaultWorker().exportArchive();
-      const blob = new Blob([new Uint8Array(zip)], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `discvault-backup-${new Date().toISOString().slice(0, 10)}.dvault`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await downloadVaultArchive("discvault-backup");
+    } catch (err) {
+      setExportError(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExporting(false);
     }
@@ -92,6 +115,11 @@ export default function Sync() {
   return (
     <div style={{ padding: "22px 24px 48px", display: "flex", flexDirection: "column", gap: 20, maxWidth: 980 }}>
       <span style={{ font: "700 20px/1.2 'Instrument Sans', system-ui, sans-serif", letterSpacing: "-.02em" }}>Sync & storage</span>
+      {actionError && (
+        <span role="alert" style={{ font: "500 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>
+          {actionError}
+        </span>
+      )}
 
       <div
         style={{
@@ -358,6 +386,11 @@ export default function Sync() {
           >
             {exporting ? "Building…" : "Export full backup (.dvault)"}
           </button>
+          {exportError && (
+            <span role="alert" style={{ font: "400 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>
+              {exportError}
+            </span>
+          )}
         </div>
       </div>
 

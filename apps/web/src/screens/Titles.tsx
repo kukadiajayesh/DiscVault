@@ -324,6 +324,7 @@ function TitlesGroupPage({
           <button
             type="button"
             onClick={() => setDrawerItem(null)}
+            aria-label="Close details"
             style={{
               alignSelf: "flex-end",
               border: 0,

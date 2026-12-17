@@ -97,8 +97,11 @@ export class VaultStore {
     return raw ? { ...DEFAULT_VAULT_QUOTAS, ...(JSON.parse(raw) as Partial<VaultQuotas>) } : DEFAULT_VAULT_QUOTAS;
   }
 
+  /** Merges with earlier overrides: setting one limit must not silently drop another set before. */
   setQuotas(overrides: Partial<VaultQuotas>): VaultQuotas {
-    this.setMeta("quotas", JSON.stringify(overrides));
+    const raw = this.meta("quotas");
+    const current = raw ? (JSON.parse(raw) as Partial<VaultQuotas>) : {};
+    this.setMeta("quotas", JSON.stringify({ ...current, ...overrides }));
     return this.quotas();
   }
 
@@ -240,6 +243,10 @@ export class VaultStore {
 
     if (existing.deleted_at && entry.baseVersion < Number(existing.version)) {
       throw new VaultError("not_found", `${entry.table} ${entry.rowId} was deleted`);
+    }
+    // Bringing a deleted disc back counts against the disc limit just like creating one.
+    if (existing.deleted_at && def.name === "disc" && this.usage().discs >= quotas.maxDiscs) {
+      throw new VaultError("quota_exceeded", "disc limit reached for this vault");
     }
     if (!existing.deleted_at && def.name === "disc" && entry.baseVersion === 0) {
       return { id: entry.id, status: "conflict", error: "disc_exists", theirs: existing };
@@ -530,7 +537,7 @@ export class VaultStore {
     const tables = [...SYNCED_TABLE_NAMES, "change_log", "scan_job", "quota_usage", "pack_part", "vault_meta"];
     let [table, after] = cursor ? [cursor.split(":")[0] ?? "", Number(cursor.split(":")[1] ?? 0)] : [tables[0] ?? "", 0];
     let index = tables.indexOf(table);
-    if (index < 0) throw new VaultError("bad_request", "invalid export cursor");
+    if (index < 0 || !Number.isInteger(after) || after < 0) throw new VaultError("bad_request", "invalid export cursor");
     const lines: string[] = cursor ? [] : [`-- DiscVault vault ${this.vaultId} export, head ${this.head()}`];
     let remaining = pageSize;
     while (index < tables.length && remaining > 0) {

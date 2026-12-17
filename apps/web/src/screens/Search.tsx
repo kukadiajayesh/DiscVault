@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePreferences } from "../app/preferences.js";
 import { vaultWorker } from "../db/rpc.js";
 import type { FileHit, FolderHit } from "../db/search.js";
 import { formatDate, formatSizeKb } from "../ui/format.js";
@@ -51,7 +52,8 @@ export default function Search() {
   const navigate = useNavigate();
   const [q, setQ] = useState(initialQ);
   const [debouncedQ, setDebouncedQ] = useState(initialQ);
-  const [scope, setScope] = useState<Scope>("Files");
+  const { prefs } = usePreferences();
+  const [scope, setScope] = useState<Scope>(prefs.defaultSearchScope);
   const [groupByDisc, setGroupByDisc] = useState(false);
   const [activeCategories, setActiveCategories] = useState<Set<string>>(new Set());
   const [discFrom, setDiscFrom] = useState("");
@@ -70,6 +72,17 @@ export default function Search() {
     navigate({ to: ".", search: (prev) => ({ ...prev, q: debouncedQ || undefined }) as never, replace: true });
   }, [debouncedQ, navigate]);
 
+  // Follow ?q= changes made from outside this screen (e.g. the top bar's search while already here).
+  // Our own URL writes always equal debouncedQ, so only external navigations get past this check.
+  const debouncedRef = useRef(debouncedQ);
+  debouncedRef.current = debouncedQ;
+  useEffect(() => {
+    if (initialQ !== debouncedRef.current) {
+      setQ(initialQ);
+      setDebouncedQ(initialQ);
+    }
+  }, [initialQ]);
+
   const filesQuery = useQuery({
     queryKey: ["search-files", debouncedQ],
     queryFn: () => vaultWorker().search(debouncedQ, { limit: 500 }),
@@ -83,11 +96,16 @@ export default function Search() {
   const catMap = useQuery({ queryKey: ["ext-category-map"], queryFn: () => vaultWorker().extensionCategoryMap() });
 
   useEffect(() => {
-    if (!debouncedQ || filesQuery.isLoading) return;
+    const wantFiles = scope !== "Folders";
+    const wantFolders = scope !== "Files";
+    if (!debouncedQ || (wantFiles && filesQuery.isLoading) || (wantFolders && foldersQuery.isLoading)) return;
     if (recorded.current === debouncedQ) return;
     recorded.current = debouncedQ;
-    void vaultWorker().recordSearch(debouncedQ, filesQuery.data?.length ?? 0);
-  }, [debouncedQ, filesQuery.data, filesQuery.isLoading]);
+    const count = (wantFiles ? (filesQuery.data?.length ?? 0) : 0) + (wantFolders ? (foldersQuery.data?.length ?? 0) : 0);
+    vaultWorker()
+      .recordSearch(debouncedQ, count)
+      .catch(() => {}); // history is best-effort
+  }, [debouncedQ, scope, filesQuery.data, filesQuery.isLoading, foldersQuery.data, foldersQuery.isLoading]);
 
   const categoryOf = useCallback((ext: string | null): string => (ext ? (catMap.data?.[ext] ?? "other") : "other"), [catMap.data]);
 
@@ -599,6 +617,7 @@ export default function Search() {
           <button
             type="button"
             onClick={() => setDrawerRow(null)}
+            aria-label="Close details"
             style={{
               alignSelf: "flex-end",
               border: 0,

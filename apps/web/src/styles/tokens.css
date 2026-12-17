@@ -124,6 +124,31 @@ textarea::placeholder {
   border-radius: 4px;
 }
 
+/* Several inputs sit inside bordered wrappers and set an inline `outline: none` for the look; inline
+   styles beat the rule above, so keyboard users lost every focus indicator there. Restore it. */
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  /* biome-ignore lint/complexity/noImportantStyles: must beat the inline outline: none */
+  outline: 2px solid var(--dv-accent) !important;
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must override inline animations */
+    animation-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must override inline animations */
+    animation-iteration-count: 1 !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must override inline animations */
+    transition-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must override inline animations */
+    scroll-behavior: auto !important;
+  }
+}
+
 #root {
   min-height: 100vh;
 }

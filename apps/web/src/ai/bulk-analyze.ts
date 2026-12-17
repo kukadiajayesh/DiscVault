@@ -1,4 +1,4 @@
-import { queryClient } from "../app/query-client.js";
+import { invalidateDiscItemQueries, queryClient } from "../app/query-client.js";
 import { analyzeDiscWithAi } from "./analyze.js";
 
 /** Minimum gap between two Gemini calls in the bulk queue, so a big library can't burn through a free-tier quota. */
@@ -95,7 +95,7 @@ export async function startBulkAnalyze(targets: BulkAnalyzeTarget[], opts: { api
       setState({ progress: { done, total: batch.length, discNo: target.discNo, waiting: false } });
       await analyzeDiscWithAi(target.discNo, { apiKey: opts.apiKey, models: opts.models, hasTitle: target.hasTitle });
       done++;
-      await queryClient.invalidateQueries({ queryKey: ["disc-nos-with-ai-items"] });
+      await invalidateDiscItemQueries();
     }
   } catch (err) {
     setState({

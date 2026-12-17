@@ -18,12 +18,6 @@
       "database_name": "discvault-directory",
       "database_id": "8e17a518-4ae9-4a6e-96ff-0ec563394429",
       "migrations_dir": "migrations"
-    },
-    {
-      "binding": "discvault_directory",
-      "database_name": "discvault-directory",
-      "database_id": "8e17a518-4ae9-4a6e-96ff-0ec563394429",
-      "remote": true
     }
   ],
   // One SQLite-backed Durable Object per vault: each user's own database.
@@ -45,8 +39,7 @@
   "kv_namespaces": [
     {
       "binding": "PACKS",
-      "id": "9c3a6d95a74440c4ae373ac90d9eecd4",
-      "remote": true
+      "id": "9c3a6d95a74440c4ae373ac90d9eecd4"
     }
   ],
   // Daily clean-up of the KV purge queue (1 of 5 free cron triggers).

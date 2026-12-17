@@ -51,16 +51,11 @@ export class LeaderChannel {
   private onMessage(data: Message): void {
     if (data.kind === "req") {
       if (!this.handler) return; // this tab isn't (or is no longer) the leader — ignore
-      this.handler(data.method, data.args)
-        .then((result) => this.channel.postMessage({ kind: "res", id: data.id, ok: true, result } satisfies Message))
-        .catch((error: unknown) =>
-          this.channel.postMessage({
-            kind: "res",
-            id: data.id,
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          } satisfies Message),
-        );
+      this.handler(data.method, data.args).then(
+        (result) => this.reply({ kind: "res", id: data.id, ok: true, result }),
+        (error: unknown) =>
+          this.reply({ kind: "res", id: data.id, ok: false, error: error instanceof Error ? error.message : String(error) }),
+      );
       return;
     }
     const waiter = this.pending.get(data.id);
@@ -68,6 +63,15 @@ export class LeaderChannel {
     this.pending.delete(data.id);
     if (data.ok) waiter.resolve(data.result);
     else waiter.reject(new Error(data.error));
+  }
+
+  /** Posting on a channel closed while the handler ran throws; the caller then just times out. */
+  private reply(message: Message): void {
+    try {
+      this.channel.postMessage(message);
+    } catch {
+      // channel already closed — nothing left to answer on
+    }
   }
 
   /** Tears down the channel and rejects any calls still in flight. */

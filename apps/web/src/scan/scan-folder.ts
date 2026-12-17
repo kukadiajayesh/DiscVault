@@ -32,6 +32,8 @@ export interface ScanResult {
   folders: PackFolder[];
   files: PackFile[];
   totalKb: number;
+  /** Paths that couldn't be read (locked/unreadable): files are still listed without size/date. */
+  unreadable: string[];
 }
 
 function toKb(bytes: number): number {
@@ -45,24 +47,37 @@ export async function scanDirectory(root: FileSystemDirectoryHandle, onFile?: (c
   let nextFolderId = 1;
   let totalKb = 0;
   let fileCount = 0;
+  const unreadable: string[] = [];
 
-  async function walk(dir: FileSystemDirectoryHandle, parentId: number | null): Promise<void> {
-    for await (const [name, handle] of dir.entries()) {
-      if (handle.kind === "directory") {
-        const id = nextFolderId++;
-        folders.push({ id, parent: parentId, name, size_kb: null, created: null });
-        await walk(handle, id);
-      } else {
-        const file = await handle.getFile();
-        const sizeKb = toKb(file.size);
-        totalKb += sizeKb;
-        files.push({ folder: parentId, name, size_kb: sizeKb, created: new Date(file.lastModified).toISOString() });
-        fileCount++;
-        onFile?.(fileCount);
+  // One unreadable file or folder (scratched sector, permission) must not abort the whole disc scan.
+  async function walk(dir: FileSystemDirectoryHandle, parentId: number | null, path: string): Promise<void> {
+    try {
+      for await (const [name, handle] of dir.entries()) {
+        const childPath = path ? `${path}/${name}` : name;
+        if (handle.kind === "directory") {
+          const id = nextFolderId++;
+          folders.push({ id, parent: parentId, name, size_kb: null, created: null });
+          await walk(handle, id, childPath);
+        } else {
+          try {
+            const file = await handle.getFile();
+            const sizeKb = toKb(file.size);
+            totalKb += sizeKb;
+            files.push({ folder: parentId, name, size_kb: sizeKb, created: new Date(file.lastModified).toISOString() });
+          } catch {
+            unreadable.push(childPath);
+            files.push({ folder: parentId, name, size_kb: null, created: null });
+          }
+          fileCount++;
+          onFile?.(fileCount);
+        }
       }
+    } catch (err) {
+      if (!path) throw err; // the chosen folder itself can't be listed: that's a failed scan, not a skip
+      unreadable.push(`${path}/`);
     }
   }
 
-  await walk(root, null);
-  return { folders, files, totalKb };
+  await walk(root, null, "");
+  return { folders, files, totalKb, unreadable };
 }

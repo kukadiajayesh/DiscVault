@@ -237,7 +237,11 @@ async function checkModelAvailable(apiKey: string, model: string): Promise<boole
 
 /** Lists the text-in/text-out Gemini models this API key can actually use for classification right now. */
 export async function listGeminiModels(apiKey: string): Promise<GeminiModelInfo[]> {
-  const response = await fetch(`${GEMINI_API_BASE}/models?pageSize=100`, { headers: { "x-goog-api-key": apiKey } });
+  const response = await fetchWithTimeout(
+    `${GEMINI_API_BASE}/models?pageSize=1000`,
+    { headers: { "x-goog-api-key": apiKey } },
+    LIST_MODELS_TIMEOUT_MS,
+  );
   if (!response.ok) {
     const body = await response.text().catch(() => "");
     throw new Error(`Gemini request failed (${response.status}): ${body.slice(0, 200) || response.statusText}`);
@@ -256,6 +260,10 @@ export async function listGeminiModels(apiKey: string): Promise<GeminiModelInfo[
   return names.map((m) => ({ name: m.name, displayName: m.displayName ?? m.name, recommended: m.name === recommended }));
 }
 
+/** A whole-disc classification can be slow on big discs, but must never hang the (bulk) analyze flow forever. */
+const IDENTIFY_REQUEST_TIMEOUT_MS = 120_000;
+const LIST_MODELS_TIMEOUT_MS = 15_000;
+
 /** Calls Gemini directly from the browser with the user's own key — see `ai/gemini-key.ts`. */
 export async function identifyDiscItems(
   apiKey: string,
@@ -266,14 +274,19 @@ export async function identifyDiscItems(
   const url = endpointFor(model);
   onLog?.(`[HTTP Request] POST ${url}`);
   const start = Date.now();
-  const response = await fetch(`${url}?key=${encodeURIComponent(apiKey)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: buildPrompt(input) }] }],
-      generationConfig: { responseMimeType: "application/json", responseSchema: RESPONSE_SCHEMA },
-    }),
-  });
+  // Key goes in a header, never the query string, so it can't leak into logs or proxies.
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: buildPrompt(input) }] }],
+        generationConfig: { responseMimeType: "application/json", responseSchema: RESPONSE_SCHEMA },
+      }),
+    },
+    IDENTIFY_REQUEST_TIMEOUT_MS,
+  );
   const duration = Date.now() - start;
   onLog?.(`[HTTP Response] POST ${url} - Status ${response.status} (${duration}ms)`);
   if (!response.ok) {
@@ -286,11 +299,17 @@ export async function identifyDiscItems(
   const parsed = JSON.parse(text) as RawResponse;
   if (!parsed || !Array.isArray(parsed.items)) throw new Error("Gemini returned an unexpected response shape");
 
-  const knownPaths = new Set(input.allFolderPaths.map((f) => f.toLowerCase()));
+  // Lower-cased path -> the folder's real path, so a model that changes the casing still maps onto the folder.
+  const knownPaths = new Map(input.allFolderPaths.map((f) => [f.toLowerCase(), f]));
   const analyzedAt = new Date().toISOString();
-  const items = parsed.items.map((item) => {
-    if (!item.contentType || !item.label || !item.summary || !item.confidence) throw new Error("Gemini returned an unexpected item shape");
-    const path = item.path && (item.path === "" || knownPaths.has(item.path.toLowerCase())) ? item.path : "";
+  // One malformed item is dropped rather than discarding the whole (otherwise valid) response.
+  type ValidItem = Partial<DiscItemDraft> & Pick<DiscItemDraft, "contentType" | "label" | "summary" | "confidence">;
+  const validItems = parsed.items.filter(
+    (item): item is ValidItem => !!item && !!item.contentType && !!item.label && !!item.summary && !!item.confidence,
+  );
+  if (parsed.items.length > 0 && validItems.length === 0) throw new Error("Gemini returned an unexpected item shape");
+  const items = validItems.map((item) => {
+    const path = (item.path && knownPaths.get(item.path.toLowerCase())) ?? "";
     return {
       path,
       contentType: item.contentType,

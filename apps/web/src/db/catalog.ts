@@ -27,10 +27,12 @@ export function listDiscs(db: SqlDb): DiscListItem[] {
 /** Disc numbers with no row at all, within the lowest..highest range (§7, Data Health). */
 export function missingDiscNumbers(db: SqlDb): number[] {
   const rows = db.all<{ disc_no: number }>(`SELECT disc_no FROM disc WHERE deleted_at IS NULL ORDER BY disc_no`);
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  if (!first || !last) return [];
   const present = new Set(rows.map((r) => r.disc_no));
-  if (rows.length === 0) return [];
-  const lo = rows[0]!.disc_no;
-  const hi = rows[rows.length - 1]!.disc_no;
+  const lo = first.disc_no;
+  const hi = last.disc_no;
   const missing: number[] = [];
   for (let n = lo; n <= hi; n++) if (!present.has(n)) missing.push(n);
   return missing;

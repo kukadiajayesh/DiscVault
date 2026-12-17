@@ -1,7 +1,7 @@
 import { vaultWorker } from "../db/rpc.js";
 import { lookupPreviewImage } from "../images/lookup.js";
 import { identifyDiscItems } from "./gemini.js";
-import { DEFAULT_GEMINI_MODEL, setGeminiModel } from "./gemini-key.js";
+import { DEFAULT_GEMINI_MODEL } from "./gemini-key.js";
 
 export interface AnalyzeDiscResult {
   itemCount: number;
@@ -59,8 +59,9 @@ export async function analyzeDiscWithAi(
     const list = opts.models.length > 1 ? `all ${opts.models.length} models failed` : "the model failed";
     throw new Error(`disc #${discNo}: ${list} —\n${failures.join("\n")}`);
   }
+  // Deliberately not persisted as the default model: a fallback after one transient 503 must not
+  // silently replace the model the user picked in Settings.
   opts.onLog?.("Gemini analysis successful! Parsing items...");
-  setGeminiModel(usedModel);
 
   const analyzedAt = new Date().toISOString();
   await vaultWorker().saveDiscAiRaw(discNo, { model: usedModel, analyzedAt, response: result.raw });

@@ -15,7 +15,7 @@ export default function Setup() {
   const [importStage, setImportStage] = useState<ImportStage>("idle");
   const [importError, setImportError] = useState<string | null>(null);
 
-  const isNewAccount = (stats?.discs ?? 0) === 0;
+  const isNewAccount = stats != null && stats.discs === 0;
 
   const onPickArchive = () => fileInput.current?.click();
 

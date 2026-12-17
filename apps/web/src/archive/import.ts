@@ -4,6 +4,8 @@ import {
   type ArchiveDisc,
   ArchiveManifest,
   archivePackPath,
+  gunzip,
+  gzip,
   isValidCatalogDate,
   type ParsedPackPart,
   packHashOf,
@@ -158,7 +160,16 @@ export async function importArchive(
     existing.add(discNo);
 
     const { parts } = await readDiscParts(disc, files);
-    const packBytes = disc.parts.reduce((sum, p) => sum + p.bytes, 0);
+    const stored = disc.parts.map((part, i) => ({
+      part: i + 1,
+      hash: part.hash,
+      bytes: part.bytes,
+      data: files[archivePackPath(disc.disc_no, disc.pack_hash, i + 1)] ?? new Uint8Array(),
+    }));
+    // Every part embeds its disc number, so a renumbered disc needs re-encoded parts (and therefore
+    // new part/pack hashes) — uploading the original bytes would make other devices reject the pack.
+    const pack = discNo === disc.disc_no ? { hash: disc.pack_hash, parts: stored } : await renumberPack(stored, discNo);
+    const packBytes = pack.parts.reduce((sum, p) => sum + p.bytes, 0);
 
     db.transaction(() => {
       writeRow(db, "disc", String(discNo), {
@@ -178,8 +189,8 @@ export async function importArchive(
           disc.folder_count,
           disc.file_count,
           disc.total_kb,
-          disc.pack_hash,
-          disc.parts.length,
+          pack.hash,
+          pack.parts.length,
           packBytes,
           disc.pack_version,
           disc.scanned_at,
@@ -189,16 +200,19 @@ export async function importArchive(
       importPackParts(
         db,
         discNo,
-        disc.pack_hash,
+        pack.hash,
         parts.map((p) => ({ ...p, disc_no: discNo })),
       );
-      for (const [i, part] of disc.parts.entries()) {
-        const data = files[archivePackPath(disc.disc_no, disc.pack_hash, i + 1)];
+      // "replace": drop parts and commits still queued for the disc's previous pack, or they would be
+      // uploaded and committed after this one and overwrite it on the server.
+      db.run(`DELETE FROM pending_pack_part WHERE disc_no = ? AND pack_hash <> ?`, [discNo, pack.hash]);
+      db.run(`DELETE FROM outbox WHERE kind = 'pack' AND op = 'pack_commit' AND table_name = 'disc' AND row_id = ?`, [String(discNo)]);
+      for (const part of pack.parts) {
         db.run(
           `INSERT INTO pending_pack_part (disc_no, pack_hash, part, part_hash, bytes, data, uploaded)
            VALUES (?, ?, ?, ?, ?, ?, 0)
            ON CONFLICT (disc_no, pack_hash, part) DO NOTHING`,
-          [discNo, disc.pack_hash, i + 1, part.hash, part.bytes, data ?? new Uint8Array()],
+          [discNo, pack.hash, part.part, part.hash, part.bytes, part.data],
         );
       }
       enqueue(db, {
@@ -207,8 +221,8 @@ export async function importArchive(
         rowId: String(discNo),
         op: "pack_commit",
         payload: {
-          pack_hash: disc.pack_hash,
-          pack_parts: disc.parts.length,
+          pack_hash: pack.hash,
+          pack_parts: pack.parts.length,
           pack_bytes: packBytes,
           pack_version: disc.pack_version,
           folder_count: disc.folder_count,
@@ -224,4 +238,18 @@ export async function importArchive(
     options.onProgress?.(index + 1, manifest.discs.length);
   }
   return result;
+}
+
+/** Re-encodes every gzipped part with a new disc number and recomputes the part and pack hashes. */
+async function renumberPack(
+  parts: { part: number; data: Uint8Array }[],
+  discNo: number,
+): Promise<{ hash: string; parts: { part: number; hash: string; bytes: number; data: Uint8Array }[] }> {
+  const rewritten = [];
+  for (const part of parts) {
+    const json = JSON.parse(new TextDecoder().decode(await gunzip(part.data))) as Record<string, unknown>;
+    const data = await gzip(new TextEncoder().encode(JSON.stringify({ ...json, disc_no: discNo })));
+    rewritten.push({ part: part.part, hash: await sha256Hex(data), bytes: data.byteLength, data });
+  }
+  return { hash: await packHashOf(rewritten.map((p) => p.hash)), parts: rewritten };
 }

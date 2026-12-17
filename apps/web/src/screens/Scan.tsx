@@ -1,15 +1,17 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSession } from "../app/session.js";
 import { vaultWorker } from "../db/rpc.js";
 import { pickDirectory, type ScanResult, scanDirectory, supportsDirectoryPicker } from "../scan/scan-folder.js";
 import { formatCount, formatSizeKb } from "../ui/format.js";
+import { mediaCapacityKb } from "../ui/media.js";
 
 type Mode = "new" | "rescan";
 type Step = 1 | 2 | 3 | 4;
 
-const MEDIA_TYPES = ["DVD-5", "DVD-9", "CD-R", "Blu-ray"];
+const MEDIA_TYPES = ["DVD-5", "DVD-9", "CD-R", "Blu-ray"] as const;
+const DEFAULT_MEDIA_TYPE: string = MEDIA_TYPES[0];
 const STEP_LABELS = ["Disc info", "Pick folder", "Preview", "Save"];
 
 /** §8 screen 7: add / re-scan disc wizard, trimmed to what the local scan engine actually does. */
@@ -26,7 +28,7 @@ export default function Scan() {
   const [step, setStep] = useState<Step>(1);
   const [discNoInput, setDiscNoInput] = useState(presetDisc != null ? String(presetDisc) : "");
   const [title, setTitle] = useState("");
-  const [mediaType, setMediaType] = useState(MEDIA_TYPES[0]!);
+  const [mediaType, setMediaType] = useState(DEFAULT_MEDIA_TYPE);
 
   const [dirName, setDirName] = useState<string | null>(null);
   const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
@@ -49,12 +51,18 @@ export default function Scan() {
     enabled: mode === "rescan" && validDiscNo,
   });
 
+  // Prefill title/media type once per disc number — not on every refetch, which would wipe edits.
+  const prefilledFor = useRef<number | null>(null);
   useEffect(() => {
-    if (mode !== "rescan") return;
+    if (mode !== "rescan") {
+      prefilledFor.current = null;
+      return;
+    }
     const d = discQuery.data ?? existing;
-    if (d) {
+    if (d && prefilledFor.current !== d.disc_no) {
+      prefilledFor.current = d.disc_no;
       setTitle(d.title ?? "");
-      setMediaType(d.media_type ?? MEDIA_TYPES[0]!);
+      setMediaType(d.media_type ?? DEFAULT_MEDIA_TYPE);
     }
   }, [mode, discQuery.data, existing]);
 
@@ -65,18 +73,24 @@ export default function Scan() {
     return n;
   }, [discsQuery.data]);
 
+  // Suggest the next free number until the user types their own; clearing the field must not refill it.
+  const discNoTouched = useRef(false);
   useEffect(() => {
-    if (mode === "new" && !discNoInput) setDiscNoInput(String(nextFree));
-  }, [nextFree, mode, discNoInput]);
+    if (mode === "new" && !discNoTouched.current && discsQuery.isSuccess) setDiscNoInput(String(nextFree));
+  }, [nextFree, mode, discsQuery.isSuccess]);
 
-  const capKb = /9$/.test(mediaType) || /Blu-ray/.test(mediaType) ? 8_500_000 : 4_700_000;
+  const capKb = mediaCapacityKb(mediaType);
 
   const choose = async () => {
     setScanError(null);
-    const handle = await pickDirectory();
-    if (!handle) return;
-    setDirHandle(handle);
-    setDirName(handle.name);
+    try {
+      const handle = await pickDirectory();
+      if (!handle) return;
+      setDirHandle(handle);
+      setDirName(handle.name);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : "Could not open the folder picker");
+    }
   };
 
   const runScan = async () => {
@@ -95,8 +109,11 @@ export default function Scan() {
     }
   };
 
+  // A ref, not just `saving` state: two fast clicks both see saving === false before a re-render.
+  const savingRef = useRef(false);
   const save = async () => {
-    if (!scanResult || !validDiscNo) return;
+    if (!scanResult || !validDiscNo || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setSaveError(null);
     try {
@@ -107,14 +124,17 @@ export default function Scan() {
         scanResult.files,
       );
       setSaved(result);
-      await refreshStats();
-      await queryClient.invalidateQueries();
       setStep(4);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "Could not save this scan");
+      return;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
+    // The commit succeeded: refreshing views is best-effort and must not read as a failed save
+    // (a retry would commit the same pack again).
+    await Promise.allSettled([refreshStats(), queryClient.invalidateQueries()]);
   };
 
   const bigFiles = (scanResult?.files ?? []).filter((f) => (f.size_kb ?? 0) > 4 * 1024 * 1024);
@@ -137,7 +157,14 @@ export default function Scan() {
             {mode === "new" ? "Add a new disc to the catalog" : title || "Re-scan this disc"}
           </span>
           <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
-            <button type="button" onClick={() => setMode("new")} style={modeBtnStyle(mode === "new")}>
+            <button
+              type="button"
+              onClick={() => {
+                discNoTouched.current = false;
+                setMode("new");
+              }}
+              style={modeBtnStyle(mode === "new")}
+            >
               New disc
             </button>
             <button type="button" onClick={() => setMode("rescan")} style={modeBtnStyle(mode === "rescan")}>
@@ -225,7 +252,10 @@ export default function Scan() {
               <span style={fieldLabel}>Disc number</span>
               <input
                 value={discNoInput}
-                onChange={(e) => setDiscNoInput(e.target.value)}
+                onChange={(e) => {
+                  discNoTouched.current = true;
+                  setDiscNoInput(e.target.value);
+                }}
                 disabled={mode === "rescan" && typeof presetDisc !== "undefined"}
                 placeholder={String(nextFree)}
                 style={fieldInput}
@@ -448,28 +478,18 @@ export default function Scan() {
               </div>
             ))}
           </div>
-          {bigFiles.length > 0 && (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                padding: "10px 13px",
-                borderRadius: 9,
-                background: "var(--dv-warn-soft)",
-                border: "1px solid var(--dv-warn)",
-              }}
-            >
-              <span className="dv-mono" style={{ fontSize: 13, color: "var(--dv-warn)" }}>
-                ⚠
-              </span>
-              <span style={{ font: "500 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-warn)" }}>
-                {bigFiles.length} file{bigFiles.length === 1 ? "" : "s"} over 4 GB
-              </span>
-            </div>
+          {bigFiles.length > 0 && <Notice>{`${bigFiles.length} file${bigFiles.length === 1 ? "" : "s"} over 4 GB`}</Notice>}
+          {scanResult && scanResult.unreadable.length > 0 && (
+            <Notice title={scanResult.unreadable.slice(0, 20).join("\n")}>
+              {`${scanResult.unreadable.length} item${scanResult.unreadable.length === 1 ? "" : "s"} couldn't be read and ${
+                scanResult.unreadable.length === 1 ? "is" : "are"
+              } listed without size or date`}
+            </Notice>
           )}
           {saveError && (
-            <span style={{ font: "500 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>{saveError}</span>
+            <span role="alert" style={{ font: "500 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>
+              {saveError}
+            </span>
           )}
         </div>
       )}
@@ -617,4 +637,28 @@ function nextBtnStyle(enabled: boolean) {
     cursor: enabled ? "pointer" : "default",
     opacity: enabled ? 1 : 0.5,
   } as const;
+}
+
+/** Amber inline warning used in the scan preview. */
+function Notice({ children, title }: { children: string; title?: string }) {
+  return (
+    <div
+      role="status"
+      title={title}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        padding: "10px 13px",
+        borderRadius: 9,
+        background: "var(--dv-warn-soft)",
+        border: "1px solid var(--dv-warn)",
+      }}
+    >
+      <span className="dv-mono" aria-hidden="true" style={{ fontSize: 13, color: "var(--dv-warn)" }}>
+        ⚠
+      </span>
+      <span style={{ font: "500 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-warn)" }}>{children}</span>
+    </div>
+  );
 }

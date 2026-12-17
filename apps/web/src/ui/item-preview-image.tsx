@@ -21,12 +21,15 @@ export function ItemPreviewImage({
 }) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  // A broken cached blob falls back to the original network URL before giving up on an image.
+  const [blobFailed, setBlobFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     let createdUrl: string | null = null;
     setObjectUrl(null);
     setFailed(false);
+    setBlobFailed(false);
     vaultWorker()
       .discItemImageBlob(itemId)
       .then((blob) => {
@@ -41,7 +44,7 @@ export function ItemPreviewImage({
     };
   }, [itemId]);
 
-  const src = objectUrl ?? imageUrl;
+  const src = objectUrl && !blobFailed ? objectUrl : imageUrl;
 
   if (!src || failed) {
     // Determine thumbnail dimension to scale the centered placeholder icon
@@ -65,5 +68,14 @@ export function ItemPreviewImage({
     );
   }
 
-  return <img src={src} alt="" onError={() => setFailed(true)} style={style} />;
+  return (
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      onError={() => (src === objectUrl && imageUrl ? setBlobFailed(true) : setFailed(true))}
+      style={style}
+    />
+  );
 }

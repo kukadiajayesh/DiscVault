@@ -9,10 +9,11 @@ import {
   subscribe as subscribeBulkAnalyze,
 } from "../ai/bulk-analyze.js";
 import { listGeminiModels } from "../ai/gemini.js";
-import { getGeminiApiKey, getGeminiModel } from "../ai/gemini-key.js";
+import { getActiveGeminiKeyId, getGeminiApiKey, getGeminiModel } from "../ai/gemini-key.js";
 import type { DiscListItem } from "../db/catalog.js";
 import { vaultWorker } from "../db/rpc.js";
 import { formatCount, formatDate, formatSizeKb } from "../ui/format.js";
+import { capacityPct } from "../ui/media.js";
 import { Button, Meter, Pill } from "../ui/primitives.js";
 
 type SortKey = "no" | "added" | "scanned" | "pct";
@@ -37,7 +38,7 @@ export default function Discs() {
   const analyzedNos = useMemo(() => new Set(analyzedQuery.data ?? []), [analyzedQuery.data]);
   const geminiApiKey = getGeminiApiKey();
   const aiModelsQuery = useQuery({
-    queryKey: ["gemini-models", geminiApiKey],
+    queryKey: ["gemini-models", getActiveGeminiKeyId()],
     queryFn: () => listGeminiModels(geminiApiKey as string),
     enabled: !!geminiApiKey,
     staleTime: 5 * 60 * 1000,
@@ -142,9 +143,16 @@ export default function Discs() {
   };
 
   const markRetired = async (discNo: number) => {
-    await vaultWorker().setDiscStatus(discNo, "retired");
-    await queryClient.invalidateQueries({ queryKey: ["missing-discs"] });
-    await queryClient.invalidateQueries({ queryKey: ["discs-recent"] });
+    try {
+      await vaultWorker().setDiscStatus(discNo, "retired");
+    } catch (err) {
+      console.error(`Could not retire disc #${discNo}`, err);
+      return;
+    }
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["missing-discs"] }),
+      queryClient.invalidateQueries({ queryKey: ["discs-recent"] }),
+    ]);
   };
 
   /**
@@ -165,11 +173,7 @@ export default function Discs() {
     void startBulkAnalyze(targets, { apiKey, models });
   };
 
-  const capacityPct = (d: DiscListItem): number => {
-    // No stored disc capacity yet; approximate against the media type's nominal size (4.7GB/8.5GB).
-    const capKb = /9$/.test(d.media_type ?? "") ? 8_500_000 : 4_700_000;
-    return d.total_kb > 0 ? Math.min(100, (d.total_kb / capKb) * 100) : 0;
-  };
+  const discCapacityPct = (d: DiscListItem): number => capacityPct(d.total_kb, d.media_type);
 
   const unanalyzedCount = rows.filter((d) => !analyzedNos.has(d.disc_no)).length;
 
@@ -317,7 +321,7 @@ export default function Discs() {
               <span>Scanned</span>
             </div>
             {rows.map((d) => {
-              const pct = capacityPct(d);
+              const pct = discCapacityPct(d);
               return (
                 <button
                   type="button"
@@ -444,7 +448,7 @@ export default function Discs() {
         <div ref={containerRef} onScroll={handleScroll} style={{ flex: 1, minHeight: 0, overflowY: "auto", paddingBottom: 24 }}>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 14 }}>
             {rows.map((d) => {
-              const pct = capacityPct(d);
+              const pct = discCapacityPct(d);
               return (
                 <button
                   type="button"

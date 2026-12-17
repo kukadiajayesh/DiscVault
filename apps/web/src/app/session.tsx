@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { type AccountResponse, bootstrapAccount, signOutAndWipe } from "../account/session.js";
+import { type AccountResponse, bootstrapAccount, signOutAndWipe, signOutKeepData } from "../account/session.js";
 import { vaultWorker } from "../db/rpc.js";
 import type { CatalogStats } from "../db/search.js";
 import type { SyncReport, SyncStatus } from "../sync/engine.js";
@@ -24,6 +24,12 @@ interface SessionContextValue {
   /** `force` runs a full sync; otherwise it's skipped when nothing changed on either side. */
   syncNow: (force?: boolean) => Promise<SyncReport | null>;
   refreshStats: () => Promise<void>;
+  /** Ends the Google session; this device keeps its copy of the vault for the next sign-in. Throws if
+   * the server couldn't be reached (the user stays signed in; see `signOutError`). */
+  endSession: () => Promise<void>;
+  /** Why the last sign-out attempt failed, shown next to every sign-out control. */
+  signOutError: string | null;
+  /** Ends the Google session and deletes this device's copy of the vault (§3.4). */
   signOut: () => Promise<void>;
   retry: () => void;
 }
@@ -94,8 +100,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       .catch((err: unknown) => {
         if (cancelled) return;
         const message = err instanceof Error ? err.message : String(err);
-        // A 401/network failure while signed out is expected, not an app error.
-        if (/401|Failed to fetch/.test(message)) {
+        // A 401, or no network with no account cached on this device, means "sign in" — not an app error.
+        if (/401|Failed to fetch|NetworkError|Load failed/.test(message)) {
           setStatus("signed-out");
         } else {
           setStatus("error");
@@ -148,14 +154,37 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => clearTimeout(timer);
   }, [status, pendingChanges, online, syncNow]);
 
-  const signOut = useCallback(async () => {
-    if (!account) return;
-    await signOutAndWipe(account.user.id, account.vault.id);
+  const resetSession = useCallback(() => {
     setAccount(null);
     setStats(null);
     setSyncStatus(null);
     setStatus("signed-out");
-  }, [account]);
+    queryClient.clear();
+  }, [queryClient]);
+
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const runSignOut = useCallback(
+    async (fn: () => Promise<void>) => {
+      setSignOutError(null);
+      try {
+        await fn();
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        setSignOutError(`Couldn't sign out (${reason}). Check your connection and try again.`);
+        throw err;
+      }
+      resetSession();
+    },
+    [resetSession],
+  );
+
+  const endSession = useCallback(async () => {
+    if (account) await runSignOut(() => signOutKeepData(account.user.id));
+  }, [account, runSignOut]);
+
+  const signOut = useCallback(async () => {
+    if (account) await runSignOut(() => signOutAndWipe(account.user.id, account.vault.id));
+  }, [account, runSignOut]);
 
   const value = useMemo<SessionContextValue>(
     () => ({
@@ -168,10 +197,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       syncing,
       syncNow,
       refreshStats,
+      endSession,
+      signOutError,
       signOut,
       retry: () => setAttempt((n) => n + 1),
     }),
-    [status, account, stats, error, online, syncStatus, syncing, syncNow, refreshStats, signOut],
+    [status, account, stats, error, online, syncStatus, syncing, syncNow, refreshStats, endSession, signOutError, signOut],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

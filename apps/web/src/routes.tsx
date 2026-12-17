@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, Outlet } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, Outlet, useParams } from "@tanstack/react-router";
 import { RequireAuth } from "./app/require-auth.js";
 import { AppShell } from "./app/shell.js";
 import Dashboard from "./screens/Dashboard.js";
@@ -53,8 +53,15 @@ const searchRoute = createRoute({
 });
 
 const discsRoute = createRoute({ getParentRoute: () => appLayoutRoute, path: "/discs", component: Discs });
-const discRoute = createRoute({ getParentRoute: () => appLayoutRoute, path: "/discs/$no", component: DiscExplorer });
-const discBrowseRoute = createRoute({ getParentRoute: () => discRoute, path: "/browse/$", component: DiscExplorer });
+/** Keyed by disc number: moving to another disc remounts the explorer, so per-disc state (AI analysis
+ * progress and logs, selection, notes draft, delete dialog) never leaks from one disc into the next. */
+function DiscExplorerRoute() {
+  const { no } = useParams({ strict: false }) as { no?: string };
+  return <DiscExplorer key={no} />;
+}
+
+const discRoute = createRoute({ getParentRoute: () => appLayoutRoute, path: "/discs/$no", component: DiscExplorerRoute });
+const discBrowseRoute = createRoute({ getParentRoute: () => discRoute, path: "/browse/$", component: DiscExplorerRoute });
 
 const scanRoute = createRoute({
   getParentRoute: () => appLayoutRoute,

@@ -12,7 +12,7 @@ import {
   type VaultQuotas,
   type VaultUsage,
 } from "@discvault/sync-protocol";
-import { enqueuePurge, releaseKvBytes, reserveKvWrite } from "../directory/directory.js";
+import { cancelPurge, enqueuePurge, releaseKvBytes, reserveKvWrite } from "../directory/directory.js";
 import type { Env } from "../env.js";
 import { secondsUntilUtcMidnight } from "../time.js";
 import { durableSqlDb, tableVersionStore } from "./durable-sql.js";
@@ -112,19 +112,27 @@ export class VaultDO extends DurableObject<Env> {
         if (!(await reserveKvWrite(this.env, info.bytes))) {
           return { ok: false, code: "free_limit", message: "shared free storage limit reached", retryAfter: secondsUntilUtcMidnight() };
         }
+        const kvKey = store.kvKey(discNo, packHash, part);
         try {
-          await this.env.PACKS.put(store.kvKey(discNo, packHash, part), data);
+          await this.env.PACKS.put(kvKey, data);
         } catch (error) {
           await releaseKvBytes(this.env, info.bytes);
           throw error;
+        }
+        // Input gates open during the awaits above, so a retried upload of the same part can have
+        // finished in the meantime: then this copy just overwrote the same key — give its bytes back.
+        if (store.part(discNo, packHash, part).uploaded) {
+          await releaseKvBytes(this.env, info.bytes);
+        } else {
+          await cancelPurge(this.env, kvKey);
         }
       }
       return { ok: true, value: { remainingParts: store.markUploaded(discNo, packHash, part) } };
     });
   }
 
-  async exportPage(vaultId: string, cursor: string | null): Promise<{ head: number; sql: string; cursor: string | null }> {
-    return this.store(vaultId).exportPage(cursor);
+  async exportPage(vaultId: string, cursor: string | null): Promise<VaultResult<{ head: number; sql: string; cursor: string | null }>> {
+    return this.guard(async () => ({ ok: true, value: this.store(vaultId).exportPage(cursor) }));
   }
 
   /** Deletes the whole vault database. Pack keys are queued for the purge cron first. */
@@ -132,6 +140,9 @@ export class VaultDO extends DurableObject<Env> {
     const keys = this.store(vaultId).allPackKeys();
     await this.queuePurge(keys, 0);
     await this.ctx.storage.deleteAll();
+    // Leave an empty but valid database: requests still in flight (or a cached session) would
+    // otherwise hit "no such table" and 500 instead of seeing an empty vault.
+    migrate(this.db, VAULT_MIGRATIONS, tableVersionStore(this.db));
     return keys.length;
   }
 

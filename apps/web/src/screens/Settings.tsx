@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type ChangeEvent, type ReactNode, useRef, useState } from "react";
-import { signOut as authSignOut } from "../account/auth-client.js";
 import { apiRequest } from "../account/session.js";
 import { listGeminiModels } from "../ai/gemini.js";
 import {
@@ -36,6 +35,7 @@ import {
   setActiveTmdbKeyId,
   type TmdbApiKeyEntry,
 } from "../images/tmdb-key.js";
+import { downloadVaultArchive } from "../ui/download.js";
 import { initials } from "../ui/format.js";
 import { Icon, type IconName } from "../ui/icons.js";
 import { ConfirmDialog, Pill } from "../ui/primitives.js";
@@ -110,27 +110,41 @@ function SectionTitle({ children }: { children: ReactNode }) {
 }
 
 function AccountTab() {
-  const { account, signOut } = useSession();
+  const { account, endSession, signOut, signOutError } = useSession();
   const navigate = useNavigate();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   if (!account) return null;
 
   const doSignOut = async () => {
-    await authSignOut();
+    try {
+      await endSession();
+    } catch {
+      return; // shown below as signOutError
+    }
     navigate({ to: "/login" });
   };
 
   const doDelete = async () => {
     setDeleting(true);
+    setDeleteError(null);
     try {
       await apiRequest("DELETE", "/account", { confirmEmail: account.user.email });
+    } catch (err) {
+      // Nothing was deleted: keep the dialog's context and say why, instead of closing silently.
+      setDeleteError(`Could not delete the account: ${err instanceof Error ? err.message : String(err)}`);
+      setDeleting(false);
+      setConfirmDelete(false);
+      return;
+    }
+    try {
       await signOut();
-      navigate({ to: "/login" });
     } finally {
       setDeleting(false);
       setConfirmDelete(false);
+      navigate({ to: "/login" });
     }
   };
 
@@ -190,6 +204,11 @@ function AccountTab() {
       >
         Sign out
       </button>
+      {signOutError && (
+        <span role="alert" style={{ font: "400 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>
+          {signOutError}
+        </span>
+      )}
       <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: 16, border: "1px solid var(--dv-err)", borderRadius: 12 }}>
         <span style={{ font: "600 13px/1 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>Danger zone</span>
         <button
@@ -210,6 +229,11 @@ function AccountTab() {
         >
           Delete my account and catalog
         </button>
+        {deleteError && (
+          <span role="alert" style={{ font: "400 12px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}>
+            {deleteError}
+          </span>
+        )}
       </div>
       {confirmDelete && (
         <ConfirmDialog
@@ -602,7 +626,7 @@ function AiTab() {
 
   const activeKey = keys.find((k) => k.id === activeId)?.key ?? "";
   const modelsQuery = useQuery({
-    queryKey: ["gemini-models", activeKey],
+    queryKey: ["gemini-models", activeId],
     queryFn: () => listGeminiModels(activeKey),
     enabled: activeKey.length > 10,
     staleTime: 5 * 60 * 1000,
@@ -831,14 +855,10 @@ function ImportExportTab() {
   const exportDvault = async () => {
     setExporting(true);
     try {
-      const { zip } = await vaultWorker().exportArchive();
-      const blob = new Blob([new Uint8Array(zip)], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `discvault-export-${new Date().toISOString().slice(0, 10)}.dvault`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await downloadVaultArchive("discvault-export");
+    } catch (err) {
+      setError(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+      setStage("error");
     } finally {
       setExporting(false);
     }

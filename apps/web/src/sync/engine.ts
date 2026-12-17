@@ -164,8 +164,9 @@ export class SyncEngine {
     let done = 0;
     let loaded = 0;
     const queue = [...discs];
+    let failed = false;
     const worker = async () => {
-      for (let disc = queue.shift(); disc; disc = queue.shift()) {
+      for (let disc = queue.shift(); disc && !failed; disc = queue.shift()) {
         if (disc.deleted) {
           removeDiscCatalog(this.db, disc.disc_no);
         } else if (disc.pack_hash) {
@@ -179,7 +180,14 @@ export class SyncEngine {
         onProgress?.({ phase: "packs", done: ++done, total: discs.length });
       }
     };
-    await Promise.all(Array.from({ length: Math.min(PACK_DOWNLOAD_CONCURRENCY, discs.length) }, worker));
+    // On the first failure the other workers stop taking new discs, so none keeps writing after this
+    // sync has already failed (and possibly overlaps the next one).
+    const guarded = () =>
+      worker().catch((error: unknown) => {
+        failed = true;
+        throw error;
+      });
+    await Promise.all(Array.from({ length: Math.min(PACK_DOWNLOAD_CONCURRENCY, discs.length) }, guarded));
     return loaded;
   }
 
@@ -263,6 +271,7 @@ export class SyncEngine {
       });
 
       let deferredUntil: string | null = null;
+      let settled = 0;
       for (const result of response.results) {
         const entry = batch.find((e) => e.id === result.id);
         if (!entry) continue;
@@ -270,18 +279,28 @@ export class SyncEngine {
           deferredUntil = new Date(Date.now() + (result.retryAfter ?? 3600) * 1000).toISOString();
           continue;
         }
+        settled++;
         this.handleResult(entry, result);
         if (result.status === "applied" || result.status === "duplicate") pushed++;
         if (result.status === "conflict") conflicts++;
       }
       onProgress?.({ phase: "push", done: pushed, total });
       if (deferredUntil) return { pushed, conflicts, deferredUntil };
+      // Nothing in the batch was settled (results missing or for unknown ids): the next batch would be
+      // the very same rows, so stop instead of re-sending them in a tight loop forever.
+      if (settled === 0) throw new Error("server returned no results for the pushed changes");
     }
   }
 
   /** Oldest unblocked entries, never two for the same row (so each carries the right base version). */
   private nextBatch(): OutboxRow[] {
-    const candidates = this.db.all<OutboxRow>(`SELECT * FROM outbox WHERE blocked = 0 ORDER BY rowid LIMIT ${LIMITS.pushBatchSize * 2}`);
+    // A row with a blocked (conflicted) change must not have later changes — e.g. its pack_commit —
+    // pushed past it: that would decide the conflict before the user does.
+    const candidates = this.db.all<OutboxRow>(
+      `SELECT * FROM outbox o WHERE blocked = 0
+         AND NOT EXISTS (SELECT 1 FROM outbox b WHERE b.blocked = 1 AND b.table_name = o.table_name AND b.row_id = o.row_id)
+       ORDER BY rowid LIMIT ${LIMITS.pushBatchSize * 2}`,
+    );
     const batch: OutboxRow[] = [];
     const rows = new Set<string>();
     for (const entry of candidates) {

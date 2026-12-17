@@ -1,6 +1,5 @@
 import { Link, type LinkProps, useNavigate, useRouterState } from "@tanstack/react-router";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { signOut as authSignOut } from "../account/auth-client.js";
 import { formatSizeKb, initials } from "../ui/format.js";
 import { Icon, type IconName, SearchGlyph } from "../ui/icons.js";
 import { SyncIndicator, type SyncState } from "../ui/primitives.js";
@@ -8,8 +7,13 @@ import { useSession } from "./session.js";
 
 function useSignOut() {
   const navigate = useNavigate();
+  const { endSession } = useSession();
   return async () => {
-    await authSignOut();
+    try {
+      await endSession();
+    } catch {
+      return; // still signed in — the error is shown via useSession().signOutError
+    }
     navigate({ to: "/login" });
   };
 }
@@ -120,6 +124,8 @@ function TopSearchBox({ compact = false }: { compact?: boolean }) {
         value={q}
         onChange={(e) => setQ(e.target.value)}
         placeholder="Search files, folders and discs"
+        aria-label="Search files, folders and discs"
+        type="search"
         style={{
           flex: 1,
           minWidth: 0,
@@ -238,24 +244,38 @@ function DesktopShell({ children }: { children: ReactNode }) {
 }
 
 function AccountMenu() {
-  const { account } = useSession();
+  const { account, signOutError } = useSession();
   const signOut = useSignOut();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
     const onClick = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      triggerRef.current?.focus(); // return focus to the menu button
+    };
     document.addEventListener("mousedown", onClick);
-    return () => document.removeEventListener("mousedown", onClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onClick);
+      document.removeEventListener("keydown", onKey);
+    };
   }, [open]);
 
   return (
     <div ref={ref} style={{ position: "relative" }}>
       <button
+        ref={triggerRef}
         type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Account menu"
         onClick={() => setOpen((o) => !o)}
         title={account ? `${account.user.name ?? account.user.email} · ${account.user.email}` : "Account"}
         style={{
@@ -333,6 +353,14 @@ function AccountMenu() {
             <Icon name="Logout" size={15} color="var(--dv-text-3)" />
             Sign out
           </button>
+          {signOutError && (
+            <span
+              role="alert"
+              style={{ padding: "4px 9px", font: "400 11px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-err)" }}
+            >
+              {signOutError}
+            </span>
+          )}
         </div>
       )}
     </div>

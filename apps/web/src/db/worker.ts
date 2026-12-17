@@ -202,13 +202,21 @@ const SYNC_TIMEOUT_MS = 15 * 60_000;
  */
 let syncInFlight: Promise<SyncReport> | null = null;
 
+let syncInFlightMode: "full" | "if-needed" | null = null;
+
 function runSync(mode: "full" | "if-needed"): Promise<SyncReport> {
-  if (!syncInFlight) {
-    const engine = new SyncEngine(requireDb(), httpTransport());
-    syncInFlight = (mode === "full" ? engine.sync() : engine.syncIfNeeded()).finally(() => {
-      syncInFlight = null;
-    });
+  if (syncInFlight) {
+    // An explicit full sync must not be satisfied by a cheap "if-needed" run that may have bailed
+    // out after its head check: queue a full run right after the in-flight one instead.
+    if (mode === "full" && syncInFlightMode === "if-needed") return syncInFlight.catch(() => undefined).then(() => runSync("full"));
+    return syncInFlight;
   }
+  const engine = new SyncEngine(requireDb(), httpTransport());
+  syncInFlightMode = mode;
+  syncInFlight = (mode === "full" ? engine.sync() : engine.syncIfNeeded()).finally(() => {
+    syncInFlight = null;
+    syncInFlightMode = null;
+  });
   return syncInFlight;
 }
 
@@ -276,11 +284,21 @@ function watchForPromotion(vaultId: string, lockName: string): void {
   cancelPromotion = () => controller.abort();
   requestLock(lockName, { signal: controller.signal })
     .then((release) => {
-      if (!release || role !== "follower") return;
+      if (!release) return;
+      // Granted after this tab stopped following (close/teardown raced the grant): hand the lock
+      // straight back, or this tab would hold it forever and a later open() would follow itself.
+      if (role !== "follower") {
+        release();
+        return;
+      }
       cancelPromotion = null;
       return becomeLeader(vaultId, release);
     })
-    .catch(() => {});
+    .catch(() => {
+      // Promotion failed to open the DB: don't stay a "leader" with no DB answering every call with
+      // an error — reset so the next open() starts clean.
+      if (role === "leader" && !current) teardown();
+    });
 }
 
 const api = {
@@ -334,7 +352,15 @@ const api = {
     const wasLeader = current?.vaultId === vaultId;
     if (wasLeader) channel?.stopServing();
     (await pool()).unlink(vaultFilename(vaultId));
-    if (wasLeader) teardown();
+    if (wasLeader) {
+      // When a follower forwarded this wipe, its reply is posted on the channel *after* this returns,
+      // so close the channel on the next task instead of inside teardown() — otherwise the reply is
+      // lost and the follower times out even though the wipe succeeded.
+      const closing = channel;
+      channel = null;
+      teardown();
+      setTimeout(() => closing?.close(), 0);
+    }
   },
 
   search: remote("search", (query: string, options: { limit?: number; offset?: number } = {}) => searchFiles(requireDb(), query, options)),

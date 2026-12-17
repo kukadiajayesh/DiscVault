@@ -21,13 +21,15 @@ export default function Dashboard() {
   const navigate = useNavigate();
   const [q, setQ] = useState("");
   const { missing, categories, mediaTypes, discs, recentSearches } = useDashboardData();
+  const missingCount = missing.data?.length ?? 0;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (q.trim()) navigate({ to: "/search", search: { q } as never });
   };
 
-  const empty = (stats?.discs ?? 0) === 0;
+  // Only an actually-loaded empty catalog shows the "scan your first disc" state — not stats still loading.
+  const empty = stats != null && stats.discs === 0;
   const recentDiscs = [...(discs.data ?? [])].sort((a, b) => (b.scanned_at ?? "").localeCompare(a.scanned_at ?? "")).slice(0, 6);
   const maxCategory = Math.max(1, ...(categories.data ?? []).map((c) => c.files));
   const totalKb = mediaTypes.data?.reduce((sum, m) => sum + m.total_kb, 0) ?? 0;
@@ -139,7 +141,7 @@ export default function Dashboard() {
         </div>
       ) : (
         <>
-          {(missing.data?.length ?? 0) > 0 && (
+          {missingCount > 0 && (
             <div
               style={{
                 display: "flex",
@@ -157,7 +159,7 @@ export default function Dashboard() {
               <span
                 style={{ flex: 1, minWidth: 0, font: "500 13px/1.4 'Instrument Sans', system-ui, sans-serif", color: "var(--dv-warn)" }}
               >
-                {missing.data!.length} missing disc number{missing.data!.length === 1 ? "" : "s"}
+                {missingCount} missing disc number{missingCount === 1 ? "" : "s"}
               </span>
             </div>
           )}
@@ -175,8 +177,8 @@ export default function Dashboard() {
               },
               {
                 label: "Missing numbers",
-                value: formatCount(missing.data?.length ?? 0),
-                color: (missing.data?.length ?? 0) > 0 ? "var(--dv-warn)" : undefined,
+                value: formatCount(missingCount),
+                color: missingCount > 0 ? "var(--dv-warn)" : undefined,
               },
             ].map((s) => (
               <div

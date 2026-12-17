@@ -81,7 +81,7 @@ export function createApp(deps: AppDeps) {
     if (!cursor && ifHead !== undefined && Number(ifHead) === (await stub.head(c.req.param("id")))) {
       return c.body(null, 304);
     }
-    return c.json(await stub.exportPage(c.req.param("id"), cursor));
+    return vaultResponse(c, await stub.exportPage(c.req.param("id"), cursor));
   });
 
   // ── Everything below needs a signed-in user ───────────────────────────

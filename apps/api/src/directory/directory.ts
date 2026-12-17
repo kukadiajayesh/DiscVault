@@ -115,6 +115,18 @@ export async function enqueuePurge(env: Env, keys: PurgeKey[], deleteAfter: Date
   }
 }
 
+/**
+ * A key that was queued for purge has just been written again (a pack re-committed with the same
+ * hash, A -> B -> A): un-queue it so the cron doesn't delete live data, and release the bytes the
+ * old copy was holding, since the new write reserved its own.
+ */
+export async function cancelPurge(env: Env, kvKey: string): Promise<void> {
+  const row = await env.DIRECTORY.prepare("DELETE FROM purge_queue WHERE kv_key = ? RETURNING bytes")
+    .bind(kvKey)
+    .first<{ bytes: number }>();
+  if (row) await releaseKvBytes(env, Number(row.bytes));
+}
+
 /** Deletes due KV keys, staying under the daily KV delete guard. Runs from the cron trigger. */
 export async function purgeDueKeys(env: Env, now = new Date()): Promise<number> {
   const day = utcDay(now);
